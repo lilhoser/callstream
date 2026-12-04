@@ -13,7 +13,7 @@ import time
 import wave
 
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 SAMPLE_RATE = 8000
 MAX_SAMPLES = 0xFFFFFE
 MAX_PENDING_CALLS = 64
@@ -104,6 +104,10 @@ def make_payload(event, capture_dir):
         if len(pcm) != sample_count * 2:
             raise ValueError("WAV ended before its declared sample count")
 
+    assignment = call.get("channel_assignment_start")
+    if assignment not in ("grant", "update"):
+        assignment = "unknown"
+
     metadata = {
         "SchemaVersion": 4,
         "SystemNumber": system_number,
@@ -118,8 +122,8 @@ def make_payload(event, capture_dir):
         "SampleRate": SAMPLE_RATE,
         "PatchedTalkgroups": call.get("patched_talkgroups") or [],
         "AudioMappingStatus": "unavailable",
-        "ChannelAssignmentStart": "unknown",
-        "BeginsChannelAssignment": False,
+        "ChannelAssignmentStart": assignment,
+        "BeginsChannelAssignment": assignment == "grant",
         "PossiblyIncompleteTransmissionStartTimeMs": None,
         "Transmissions": [],
     }
@@ -176,8 +180,7 @@ def run_plugin(source, output):
     worker = Thread(target=deliver, daemon=True)
     worker.start()
     emit("ready")
-    emit("notice", key="capture-evidence", state="warning",
-         message="Pro WAVs can be transcribed. Their assignment starts are unverified.")
+    emit("log", level="info", message="Pro calls without assignment evidence are sent as unverified.")
 
     grace = 3.0
     try:

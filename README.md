@@ -371,10 +371,22 @@ mono PCM WAV per TCP connection. Callstream has no receipt from PizzaWave, so
 check the receiving instance for persisted audio. Delivery failures are
 reported in Pro, and the adapter does not automatically resend them.
 
-Pro's public recording event supplies a complete WAV file and timestamps.
-Its assignment start and per-transmission sample boundaries are unavailable.
-PizzaWave can retain and transcribe those recordings. An unverified call cannot
-independently create a production incident.
+Stock Pro supplies each parent WAV and its timestamps. Its current plugin event
+omits the message that started a P25 assignment. For the Raymond trial,
+apply [the P25 assignment patch](pro/patches/assignment-start-v0.6.2.patch)
+to Pro v0.6.2 at commit `55af37936a09e23e896405f333fc6f299bf7009e` and build
+Pro using its documented release build. The patch adds optional
+`channel_assignment_start` evidence to the recording JSON. It records a
+`grant` or `update` only when Pro attaches a recorder on the message
+that created the assignment. Subsequent refreshes do not replace that
+evidence. A continuation file, or a call without evidence, stays unverified.
+
+The adapter forwards the assignment evidence independently of the parent WAV.
+PizzaWave allows a verified original grant to seed an incident. An
+update-started or unverified WAV can be stored and transcribed and cannot
+seed an incident on its own. Pro does not provide exact transmission sample
+ranges through this adapter, so it sends no inferred ranges. The listener's
+short-fragment suppression still requires actual transmission evidence.
 
 Check the plugin with:
 
