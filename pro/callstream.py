@@ -13,7 +13,7 @@ import time
 import wave
 
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 SAMPLE_RATE = 8000
 MAX_SAMPLES = 0xFFFFFE
 MAX_PENDING_CALLS = 64
@@ -77,6 +77,42 @@ def integer_field(data, key):
     return number
 
 
+def saved_transmissions(call, samples, assignment):
+    """Map only decoder-delimited, post-trim spans, never rounded srcList positions."""
+    saved = call.get("saved_transmissions")
+    if not saved:
+        return []
+    if not isinstance(saved, list) or len(saved) > 4096:
+        raise ValueError("Invalid transmission array")
+    rows = []
+    cursor = 0
+    for span in saved:
+        offset = integer_field(span, "start_sample")
+        size = integer_field(span, "sample_count")
+        first = integer_field(span, "first_ms")
+        last = integer_field(span, "last_ms")
+        if (offset != cursor or not size or size > samples - cursor or
+                not first or first > last or (rows and first <= rows[-1]["StopTimeMs"])):
+            raise ValueError("Inconsistent saved transmission")
+        state = ("unknown" if assignment == "unknown" else
+                 "possibly_incomplete" if not rows and assignment == "update" else "observed_boundary")
+        src = None if span.get("source") is None else integer_field(span, "source")
+        errors = None if span.get("error_count") is None else integer_field(span, "error_count")
+        row = dict(SourceId=src or None, SourceIdProvenance="unknown", StartStatus=state,
+                   Talkgroup=integer_field(call, "talkgroup"), Frequency=integer_field(call, "freq"),
+                   TdmaSlot=integer_field(call, "tdma_slot") if call.get("phase2_tdma") else 0,
+                   StartTimeMs=first, StopTimeMs=last, StartSample=offset, SampleCount=size,
+                   FrameCount=span.get("frames"), BadFrameCount=span.get("bad_frames"),
+                   ErrorCountAvailable=errors is not None, SpikeCountAvailable=False)
+        if errors is not None:
+            row["ErrorCount"] = errors
+        rows.append(row)
+        cursor += size
+    if cursor != samples:
+        raise ValueError("Incomplete transmission coverage")
+    return rows
+
+
 def make_payload(event, capture_dir):
     call = event["call"]
     wav_path = Path(event["files"]["wav"]).resolve(strict=True)
@@ -108,6 +144,15 @@ def make_payload(event, capture_dir):
     if assignment not in ("grant", "update"):
         assignment = "unknown"
 
+    quality = {key: call[key] for key in (
+        "signal", "noise", "snr", "clean_voice_pct", "errorList", "audio_normalized",
+        "transmission_id", "phase2_tdma", "tdma_slot") if key in call}
+    try:
+        rows = saved_transmissions(call, sample_count, assignment)
+    except (KeyError, TypeError, ValueError):
+        # A corrupt extension must not discard a good parent call or fabricate a span.
+        rows = []
+        quality["mapping_error"] = "invalid_saved_transmissions"
     metadata = {
         "SchemaVersion": 4,
         "SystemNumber": system_number,
@@ -121,11 +166,13 @@ def make_payload(event, capture_dir):
         "StopTimeMs": stop_ms,
         "SampleRate": SAMPLE_RATE,
         "PatchedTalkgroups": call.get("patched_talkgroups") or [],
-        "AudioMappingStatus": "unavailable",
+        "AudioMappingStatus": "exact_reconstructed" if rows else "unavailable",
+        "ProReception": quality,
         "ChannelAssignmentStart": assignment,
         "BeginsChannelAssignment": assignment == "grant",
-        "PossiblyIncompleteTransmissionStartTimeMs": None,
-        "Transmissions": [],
+        "PossiblyIncompleteTransmissionStartTimeMs": (
+            rows[0]["StartTimeMs"] if rows and assignment == "update" else None),
+        "Transmissions": rows,
     }
     encoded = json.dumps(metadata, separators=(",", ":")).encode("utf-8")
     if len(encoded) > 1024 * 1024:

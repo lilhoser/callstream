@@ -1,0 +1,232 @@
+diff --git a/crates/trunk-core/src/trunk/calls.rs b/crates/trunk-core/src/trunk/calls.rs
+index 9b1e4749..3d7bb30a 100644
+--- a/crates/trunk-core/src/trunk/calls.rs
++++ b/crates/trunk-core/src/trunk/calls.rs
+@@ -16,7 +16,7 @@ use super::patches::Patches;
+ use super::talkgroups::{Talkgroup, Talkgroups};
+ use super::voice::{CipherId, VoiceKind};
+ use crate::nxdn::Rate;
+-use trunk_recorder_plugin::VoiceMode;
++use trunk_recorder_plugin::{ChannelAssignmentStart, VoiceMode};
+ use crate::dsp::inband::subaudible::{Tone, ToneHeard};
+ use crate::position::Position;
+ 
+@@ -288,6 +288,8 @@ pub struct Call {
+     pub duplex: bool,
+     pub mode: bool,
+     pub start_s: f64,
++    /// The control message that created this call, immutable on refresh.
++    pub channel_assignment_start: Option<ChannelAssignmentStart>,
+     pub last_update_s: f64,
+     /// When the recorder took in that update, by its own clock: the call
+     /// timeout counts from here, as Trunk Recorder's does. A control
+@@ -345,6 +347,7 @@ impl Call {
+             duplex: false,
+             mode: false,
+             start_s,
++            channel_assignment_start: None,
+             last_update_s: start_s,
+             heard_s: now_s,
+             last_audio_s: start_s,
+@@ -384,6 +387,7 @@ impl Call {
+             duplex,
+             mode,
+             start_s: _,
++            channel_assignment_start: _,
+             last_update_s,
+             heard_s: _,
+             last_audio_s: _,
+@@ -417,6 +421,8 @@ impl Call {
+             duplex,
+             mode,
+             start_s: now_s,
++            // Reusing a channel for a new file does not establish a new grant.
++            channel_assignment_start: None,
+             last_update_s: last_update_s.max(now_s),
+             heard_s: now_s,
+             last_audio_s: now_s,
+@@ -1079,6 +1085,15 @@ impl CallManager {
+             c.nac = Some(m.nac);
+         }
+         Self::admit(&mut c, &self.cfg, p, host);
++        // Hearing a grant does not establish a recorded start if no recorder
++        // was attached when this assignment arrived.
++        if c.recording {
++            c.channel_assignment_start = match m.kind {
++                MessageType::Grant | MessageType::UuVGrant | MessageType::PhoneGrant => Some(ChannelAssignmentStart::Grant),
++                MessageType::Update => Some(ChannelAssignmentStart::Update),
++                _ => None,
++            };
++        }
+         ev.push(CallEvent::Start(c.clone()));
+         self.calls.push(c);
+     }
+@@ -1103,6 +1118,7 @@ impl CallManager {
+         if c.reason.is_some() && c.recording {
+             host.release(c);
+             c.recording = false;
++            c.channel_assignment_start = None;
+         }
+         match c.reason {
+             // No audio to record, but its terminators' link control is in
+@@ -1175,6 +1191,54 @@ mod tests {
+         Sys::new(CallConfig { record_unknown: false, ..Default::default() }, tgs)
+     }
+ 
++    #[test]
++    fn initial_grant_or_update_is_preserved_on_refresh_and_not_inherited_by_a_split() {
++        use crate::trunk::frames::FrameErrors;
++        use crate::trunk::record::{Reception, RecordedOn, SystemKind};
++        use crate::trunk::{SiteId, SystemId};
++
++        let errors = FrameErrors::default();
++        for (first, follow, expected, start_s) in [
++            (MessageType::Grant, MessageType::Update, ChannelAssignmentStart::Grant, 1.0),
++            (MessageType::Update, MessageType::Grant, ChannelAssignmentStart::Update, 5.0),
++        ] {
++            let mut m = manager();
++            let mut ev = Vec::new();
++            m.handle(&[msg(first, start_s, 101), msg(follow, start_s + 0.5, 101)], &mut Host, &mut ev);
++            assert_eq!(m.calls.len(), 1);
++            let call = &m.calls[0];
++            assert_eq!(call.channel_assignment_start, Some(expected));
++            let continued = call.continued(17, start_s + 1.0, vec![], CarriesOn::NewTransmission);
++            assert_eq!(continued.channel_assignment_start, None);
++
++            let (record, _) = call_record(call, &ConcludeInfo {
++                short_name: "p25-assignment-fixture",
++                system_type: SystemKind::P25,
++                system_id: SystemId(1),
++                site: "test",
++                site_id: SiteId(1),
++                epoch_ms_at_zero: 1_800_000_000_000.0,
++                audio_seconds: 0.7,
++                errors: &errors,
++                tones: &[],
++                patterns: &[],
++                signals: &[],
++                on: RecordedOn::default(),
++                end_s: start_s + 0.7,
++                units: None,
++                unit_tags: None,
++                freq_error_hz: 0,
++                reception: Reception::default(),
++                first_s: None,
++                call_num: None,
++                first_talker: None,
++            });
++            assert_eq!(record.channel_assignment_start, Some(expected));
++            let json = record.to_json();
++            println!("P25_ASSIGNMENT_FIXTURE={json}");
++        }
++    }
++
+     #[test]
+     fn a_call_on_a_channel_never_resolved_is_counted_once_as_missed() {
+         let mut m = manager();
+diff --git a/crates/trunk-core/src/trunk/record.rs b/crates/trunk-core/src/trunk/record.rs
+index b49eef98..d0020bd3 100644
+--- a/crates/trunk-core/src/trunk/record.rs
++++ b/crates/trunk-core/src/trunk/record.rs
+@@ -244,6 +244,7 @@ pub fn call_record(call: &Call, info: &ConcludeInfo) -> (CallRecord, String) {
+         call_num: info.call_num.unwrap_or(call.id) as u64,
+         transmission_id: format!("{}-{}-{talker}-{}", info.short_name, call.talkgroup, ms(info.first_s.unwrap_or(call.start_s))),
+         end_reason: call.end,
++        channel_assignment_start: if info.system_type == SystemKind::P25 { call.channel_assignment_start } else { None },
+         freq: call.freq_hz,
+         freq_error: info.freq_error_hz as i64,
+         signal: info.reception.signal_db(),
+diff --git a/crates/trunk-pro/src/db/read.rs b/crates/trunk-pro/src/db/read.rs
+index de7441d0..4966bb91 100644
+--- a/crates/trunk-pro/src/db/read.rs
++++ b/crates/trunk-pro/src/db/read.rs
+@@ -193,6 +193,7 @@ mod tests {
+             let mut r = crate::db::row::tests::record(9179, 1_700_000_000_123);
+             r.call_num = 42;
+             r.transmission_id = "t-1".into();
++            r.channel_assignment_start = Some(trunk_recorder_plugin::ChannelAssignmentStart::Update);
+             r.freq_error = -12;
+             (r.signal, r.noise, r.snr, r.clean_voice_pct) = (Some(-60.25), Some(-110.5), None, Some(97.5));
+             (r.tdma_slot, r.phase2_tdma, r.emergency, r.priority, r.encrypted, r.algid, r.key_id, r.decrypted) = (1, true, true, 3, true, 0x84, 7, true);
+diff --git a/crates/trunk-pro/src/db/row.rs b/crates/trunk-pro/src/db/row.rs
+index e8c9688b..7b45d5d7 100644
+--- a/crates/trunk-pro/src/db/row.rs
++++ b/crates/trunk-pro/src/db/row.rs
+@@ -72,6 +72,8 @@ struct Detail {
+     site_id: u32,
+     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "trunk_recorder_plugin::known")]
+     end_reason: Option<trunk_recorder_plugin::CallEnd>,
++    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "trunk_recorder_plugin::known")]
++    channel_assignment_start: Option<trunk_recorder_plugin::ChannelAssignmentStart>,
+     /// Fields of the record this version doesn't know.
+     #[serde(skip_serializing_if = "Map::is_empty")]
+     extra: Map<String, Value>,
+@@ -98,6 +100,7 @@ pub fn call_values(row: &CallRow) -> Vec<V> {
+         copies: r.copies.clone(),
+         site_id: r.site_id,
+         end_reason: r.end_reason,
++        channel_assignment_start: r.channel_assignment_start,
+         extra: r.extra.clone(),
+     };
+     vec![
+@@ -215,6 +218,7 @@ pub fn stored_call(r: &Row, at: usize, short_name: String, src_list: Vec<SrcEntr
+         call_num: r.int(i(9)) as u64,
+         transmission_id: r.text(i(10)),
+         end_reason: detail.end_reason,
++        channel_assignment_start: detail.channel_assignment_start,
+         freq: r.int(i(11)) as u64,
+         freq_error: r.int(i(12)),
+         signal: r.opt_real(i(13)),
+diff --git a/crates/trunk-recorder-plugin/src/protocol.rs b/crates/trunk-recorder-plugin/src/protocol.rs
+index c2c17a45..eaa0713e 100644
+--- a/crates/trunk-recorder-plugin/src/protocol.rs
++++ b/crates/trunk-recorder-plugin/src/protocol.rs
+@@ -540,6 +540,14 @@ pub struct CallFiles {
+     pub m4a: Option<PathBuf>,
+ }
+ 
++/// Which control-channel message created a P25 recording.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum ChannelAssignmentStart {
++    Grant,
++    Update,
++}
++
+ /// A call's JSON, in Trunk Recorder's format: the `.json` file beside its
+ /// audio. The recorder makes one of these for every call and writes it as
+ /// it serialises (field order, flags as 0/1, levels to a tenth of a dB);
+@@ -572,6 +580,10 @@ pub struct CallRecord {
+     /// channel said it's over: TETRA), `stopped`. None: not said.
+     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "known")]
+     pub end_reason: Option<crate::CallEnd>,
++    /// The message that created this P25 call. Absent for a continuation
++    /// file or when the recorder cannot establish the assignment start.
++    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "known")]
++    pub channel_assignment_start: Option<ChannelAssignmentStart>,
+     /// Hz.
+     pub freq: u64,
+     /// How far off its channel the voice carrier came in, Hz (the mean over the call).
+@@ -707,6 +719,7 @@ impl Default for CallRecord {
+             call_num: 0,
+             transmission_id: String::new(),
+             end_reason: None,
++            channel_assignment_start: None,
+             freq: 0,
+             freq_error: 0,
+             signal: None,
+diff --git a/docs/developer/plugins/events.md b/docs/developer/plugins/events.md
+index 141af412..ce6e938e 100644
+--- a/docs/developer/plugins/events.md
++++ b/docs/developer/plugins/events.md
+@@ -96,6 +96,10 @@ What the SDK adds to `CallRecord`:
+ 
+ Fields worth knowing:
+ 
++- **`channel_assignment_start`** is `grant` or `update` when a P25 call began
++  recording on the message that created it. It is absent for a continuation
++  file or a call whose assignment start is unverified. This field describes
++  the assignment, independently of the sample boundaries within the WAV.
+ - **`patched_talkgroups`** is there only when the call's talkgroup was patched with others during
+   the call: every talkgroup in the patch, its own included, ascending (empty when absent). A
+   patched call is usually recorded on the patch's supergroup, which is often not in the talkgroup

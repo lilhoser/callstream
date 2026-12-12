@@ -1,0 +1,218 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 0cf7ee67..3f8de222 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3704,6 +3704,7 @@ dependencies = [
+  "sdr-decode",
+  "sdr-stream",
+  "serde",
++ "serde_json",
+  "trunk-recorder-plugin",
+  "zeroize",
+ ]
+diff --git a/crates/trunk-core/Cargo.toml b/crates/trunk-core/Cargo.toml
+index 8708caed..39b81312 100644
+--- a/crates/trunk-core/Cargo.toml
++++ b/crates/trunk-core/Cargo.toml
+@@ -10,6 +10,7 @@ repository.workspace = true
+ [dependencies]
+ # A talkgroup as the recorder, its store and its interfaces carry it (JSON).
+ serde.workspace = true
++serde_json.workspace = true
+ # The call record (CallRecord): the type plugins read it as.
+ trunk-recorder-plugin.workspace = true
+ rustfft.workspace = true
+diff --git a/crates/trunk-core/src/trunk/frames.rs b/crates/trunk-core/src/trunk/frames.rs
+index 66215388..f3131cdf 100644
+--- a/crates/trunk-core/src/trunk/frames.rs
++++ b/crates/trunk-core/src/trunk/frames.rs
+@@ -117,6 +117,16 @@ impl CallFrames {
+         self.errors.add(f);
+     }
+ 
++    /// Frame counts for an exact interval of the retained audio, when aligned.
++    pub fn span_stats(&self, start: usize, end: usize, len: usize) -> Option<(usize, u64, usize)> {
++        let n = self.errors.frame_samples();
++        if len != self.stats.len() * n || !start.is_multiple_of(n) || !end.is_multiple_of(n) {
++            return None;
++        }
++        let stats = self.stats.get(start / n..end / n)?;
++        Some((stats.len(), stats.iter().filter_map(|f| f.errs.map(u64::from)).sum(), stats.iter().filter(|f| f.bad).count()))
++    }
++
+     /// Frames so far.
+     pub fn count(&self) -> usize {
+         self.stats.len()
+@@ -150,6 +160,17 @@ mod tests {
+         VoiceFrame { codec: Codec::Imbe, bits: vec![1; 88], e0: 0, errs, erased: false, kind, tone: None }
+     }
+ 
++    #[test]
++    fn saved_span_uses_only_its_frames() {
++        let mut frames = CallFrames::default();
++        frames.push(&frame(5, Kind::Voice));
++        frames.push(&frame(2, Kind::Repeat));
++        let n = frames.errors.frame_samples();
++        assert_eq!(frames.span_stats(n, n*2, n*2), Some((1, 2, 1)));
++        assert_eq!(frames.span_stats(1, n*2, n*2), None);
++        assert_eq!(frames.span_stats(0, n, n*3), None);
++    }
++
+     #[test]
+     fn errors_bucket_by_ten_seconds() {
+         let mut e = FrameErrors::default();
+diff --git a/crates/trunk-core/src/trunk/record.rs b/crates/trunk-core/src/trunk/record.rs
+index d0020bd3..a12e502f 100644
+--- a/crates/trunk-core/src/trunk/record.rs
++++ b/crates/trunk-core/src/trunk/record.rs
+@@ -127,7 +127,40 @@ pub struct Transmissions {
+     marks: Vec<(f64, usize)>,
+ }
+ 
++#[derive(Clone, Debug)]
++pub(super) struct SavedSpan {
++    start: usize,
++    len: usize,
++    first: f64,
++    last: f64,
++    src: Option<u32>,
++}
++
+ impl Transmissions {
++    /// Use the same decoder gaps and retained ranges as the saved audio.
++    /// Source changes alone never invent boundaries. Suppress ambiguous IDs.
++    pub(super) fn saved_spans(&self, len: usize, kept: Option<&[std::ops::Range<usize>]>, sources: &[super::calls::CallSource]) -> Vec<SavedSpan> {
++        let mut spans = Vec::new();
++        let mut offset = 0;
++        let ends = self.txs.iter().skip(1).map(|t| t.start).chain([len]);
++        for (tx, end) in self.txs.iter().zip(ends) {
++            let r = tx.start..end;
++            if r.is_empty() || kept.is_some_and(|ranges| !ranges.contains(&r)) {
++                continue;
++            }
++            let lo = self.marks.partition_point(|&(_, at)| at < r.start);
++            let hi = self.marks.partition_point(|&(_, at)| at < r.end);
++            if lo == hi || self.marks[lo].1 != r.start {
++                return Vec::new();
++            }
++            let mut ids = sources.iter().filter(|s| s.src != 0 && s.audio_pos.is_some_and(|p| r.contains(&p))).map(|s| s.src);
++            let src = ids.next().filter(|id| ids.all(|other| other == *id));
++            spans.push(SavedSpan { start: offset, len: r.len(), first: self.marks[lo].0, last: self.marks[hi-1].0, src });
++            offset += r.len();
++        }
++        if offset == kept.map_or(len, |ranges| ranges.iter().map(|r| r.len()).sum()) { spans } else { Vec::new() }
++    }
++
+     /// Audio is about to be appended at `at` (the call's sample count), at time `t_s`.
+     pub fn note(&mut self, at: usize, t_s: f64) {
+         if self.last_s.is_none_or(|l| t_s - l > TRANSMISSION_GAP_S) && self.txs.last().is_none_or(|x| x.start != at) {
+@@ -413,6 +446,24 @@ mod tests {
+     use super::*;
+     use super::super::calls::Voice;
+ 
++    #[test]
++    fn saved_spans_follow_pcm_after_filtering() {
++        use super::super::calls::CallSource;
++        let mut t = Transmissions::default();
++        for (at, time) in [(0, 0.1), (160, 0.2), (320, 1.0), (480, 2.0), (640, 2.1)] {
++            t.note(at, time);
++        }
++        let src = |src, pos| CallSource { src, time_s: 0., audio_pos: Some(pos), ..Default::default() };
++        let ids = [src(1, 0), src(2, 320), src(3, 480), src(4, 640)];
++        let spans = t.saved_spans(800, Some(&[0..320, 480..800]), &ids);
++        assert_eq!(spans.len(), 2);
++        assert_eq!((spans[0].start, spans[0].len, spans[0].src), (0, 320, Some(1)));
++        assert_eq!((spans[1].start, spans[1].len, spans[1].src), (320, 320, None));
++        assert_eq!((spans[1].first, spans[1].last), (2.0, 2.1));
++        assert_eq!(t.saved_spans(800, None, &ids).len(), 3);
++        assert!(t.saved_spans(800, Some(&[]), &ids).is_empty());
++    }
++
+     #[test]
+     fn tones_are_written_with_their_sender() {
+         use super::super::calls::CallSource;
+@@ -638,7 +689,7 @@ pub fn save_call(h: Held, cx: &SaveContext) -> Result<Concluded, Unsaved> {
+     let rules = &cx.rules;
+     let freq_error_hz = h.rec.freq_error_hz();
+     let Held { call, rec, on, .. } = h;
+-    let Recorded { mut audio, frames, inband, reception, steady, .. } = rec;
++    let Recorded { mut audio, frames, inband, reception, steady, saved_spans, .. } = rec;
+     let record_of = |call: &Call, audio_seconds: f64| {
+         call_record(
+             call,
+@@ -688,6 +739,19 @@ pub fn save_call(h: Held, cx: &SaveContext) -> Result<Concluded, Unsaved> {
+     } else {
+         loudness::gain(&mut audio, mbe::SAMPLE_RATE, gain_db);
+     }
+-    let (record, base_name) = record_of(&call, audio.len() as f64 / mbe::SAMPLE_RATE as f64);
++    let (mut record, base_name) = record_of(&call, audio.len() as f64 / mbe::SAMPLE_RATE as f64);
++    if cx.system_type == SystemKind::P25 && !saved_spans.is_empty() && saved_spans.iter().map(|s| s.len).sum::<usize>() == audio.len() {
++        let ms = |t: f64| (cx.epoch_ms_at_zero + t * 1000.).round() as i64;
++        let rows = saved_spans.iter().map(|s| {
++            let stats = frames.span_stats(s.start, s.start + s.len, audio.len());
++            serde_json::json!({
++                "start_sample": s.start, "sample_count": s.len, "source": s.src,
++                "first_ms": ms(s.first), "last_ms": ms(s.last),
++                "frames": stats.map(|f| f.0), "error_count": stats.map(|f| f.1), "bad_frames": stats.map(|f| f.2),
++            })
++        }).collect();
++        record.extra.insert("saved_transmissions".into(), serde_json::Value::Array(rows));
++        record.extra.insert("audio_normalized".into(), rules.normalize.into());
++    }
+     Ok(Concluded { call, record, short_name: cx.short_name.to_string(), site: cx.site.to_string(), base_name, audio })
+ }
+diff --git a/crates/trunk-core/src/trunk/recorded.rs b/crates/trunk-core/src/trunk/recorded.rs
+index 8bd52410..a2c2e96d 100644
+--- a/crates/trunk-core/src/trunk/recorded.rs
++++ b/crates/trunk-core/src/trunk/recorded.rs
+@@ -18,6 +18,8 @@ pub struct Recorded {
+     pub frames: CallFrames,
+     /// Where each transmission starts in `audio`.
+     pub tx: Transmissions,
++    /// Transmission boundaries in the retained PCM, established before trim removes the marks.
++    pub(super) saved_spans: Vec<super::record::SavedSpan>,
+     pub inband: InBand,
+     /// How strong it came in.
+     pub reception: Reception,
+@@ -31,7 +33,7 @@ pub struct Recorded {
+ 
+ impl Recorded {
+     pub fn new(inband: InBandSpec) -> Self {
+-        Recorded { audio: Vec::new(), frames: CallFrames::default(), tx: Transmissions::default(), inband: InBand::new(inband), reception: Reception::default(), steady: None, freq_error: (0.0, 0) }
++        Recorded { audio: Vec::new(), frames: CallFrames::default(), tx: Transmissions::default(), saved_spans: Vec::new(), inband: InBand::new(inband), reception: Reception::default(), steady: None, freq_error: (0.0, 0) }
+     }
+ 
+     /// Voice heard by air time `now_s`: `samples`, and (digital) the frames
+@@ -86,7 +88,9 @@ impl Recorded {
+     pub fn trim(&mut self, sources: &mut [CallSource], min_tx_s: f64) {
+         self.finish();
+         self.tx.place(sources, self.audio.len());
+-        if let Some(ranges) = self.tx.kept(self.audio.len(), min_tx_s, SAMPLE_RATE) {
++        let ranges = self.tx.kept(self.audio.len(), min_tx_s, SAMPLE_RATE);
++        self.saved_spans = self.tx.saved_spans(self.audio.len(), ranges.as_deref(), sources);
++        if let Some(ranges) = ranges {
+             // Kept audio before it (a source in a part left out starts where the next kept part does).
+             let moved = |p: usize| ranges.iter().map(|r| p.clamp(r.start, r.end) - r.start).sum::<usize>();
+             for s in sources.iter_mut() {
+diff --git a/docs/developer/plugins/events.md b/docs/developer/plugins/events.md
+index ce6e938e..0bc494d7 100644
+--- a/docs/developer/plugins/events.md
++++ b/docs/developer/plugins/events.md
+@@ -100,6 +100,17 @@ Fields worth knowing:
+   recording on the message that created it. It is absent for a continuation
+   file or a call whose assignment start is unverified. This field describes
+   the assignment, independently of the sample boundaries within the WAV.
++- **`saved_transmissions`** is optional for P25. Each entry covers
++  `sample_count` samples starting at zero-based `start_sample` in the
++  final mono WAV. The decoder's transmission gaps delimit these ranges.
++  Removed transmissions leave no holes. `first_ms` and `last_ms` are
++  Unix timestamps of the first and last appended blocks. Use the sample
++  offsets for slicing. A single associated radio ID may appear in `source`
++  without proof that it came from voice frames. Missing or ambiguous
++  IDs are null. `frames`, `error_count` and `bad_frames` are null when
++  frame statistics cannot be aligned to the retained samples.
++- **`audio_normalized`** accompanies these ranges and reports the effective
++  normalization switch. Quiet or short recordings can pass through unchanged.
+ - **`patched_talkgroups`** is there only when the call's talkgroup was patched with others during
+   the call: every talkgroup in the patch, its own included, ascending (empty when absent). A
+   patched call is usually recorded on the patch's supergroup, which is often not in the talkgroup

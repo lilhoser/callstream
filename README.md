@@ -371,22 +371,31 @@ mono PCM WAV per TCP connection. Callstream has no receipt from PizzaWave, so
 check the receiving instance for persisted audio. Delivery failures are
 reported in Pro, and the adapter does not automatically resend them.
 
-Stock Pro supplies each parent WAV and its timestamps. Its current plugin event
-omits the message that started a P25 assignment. For the Raymond trial,
-apply [the P25 assignment patch](pro/patches/assignment-start-v0.6.2.patch)
-to Pro v0.6.2 at commit `55af37936a09e23e896405f333fc6f299bf7009e` and build
-Pro using its documented release build. The patch adds optional
-`channel_assignment_start` evidence to the recording JSON. It records a
-`grant` or `update` only when Pro attaches a recorder on the message
-that created the assignment. Subsequent refreshes do not replace that
-evidence. A continuation file, or a call without evidence, stays unverified.
+For Pro v0.6.5 (`1faa497d87008481e71a14900c4fe86d4dcad87a`), apply
+[the assignment patch](pro/patches/assignment-start-v0.6.5.patch) followed by
+[the transmission patch](pro/patches/retained-transmissions-v0.6.5.patch)
+to a clean Pro source tree, then build Pro using its release instructions.
+The older v0.6.2 assignment patch only supplies assignment evidence.
+Keep unrelated radio driver fixes in your recorder build when upgrading.
 
-The adapter forwards the assignment evidence independently of the parent WAV.
-PizzaWave allows a verified original grant to seed an incident. An
-update-started or unverified WAV can be stored and transcribed and cannot
-seed an incident on its own. Pro does not provide exact transmission sample
-ranges through this adapter, so it sends no inferred ranges. The listener's
-short-fragment suppression still requires actual transmission evidence.
+`channel_assignment_start` records a grant or update only when Pro attached
+a recorder on the message creating the assignment. A later refresh cannot
+replace it. Continuations stay unverified. Only a verified original grant
+can seed an incident. The adapter checks that `saved_transmissions` covers
+the entire retained WAV in sample order. A stock event without these
+ranges still forwards audio. Invalid coverage sets
+`ProReception.mapping_error` and leaves the timeline unavailable.
+Neither case uses rounded source changes to estimate ranges. Radio ID
+provenance stays unknown. Missing counters do not certify clean reception.
+
+For normalization, check each system's `recording.normalizeAudio` setting.
+A system override takes precedence over the global switch. After every
+recorder or adapter update, check a new P25 WAV and its JSON against the
+receiving database. Verify `ProReception.audio_normalized` matches the
+intended setting, `AudioMappingStatus` is `exact_reconstructed`, and stored
+transmission lengths sum to the WAV sample count. Normalization works on
+the saved waveform and can leave short or quiet signals unchanged. Archive
+raw samples separately if you need a pre-normalization comparison.
 
 Check the plugin with:
 

@@ -30,6 +30,48 @@ def write_call(root, sample_rate=8000):
 
 
 class CallstreamPluginTest(unittest.TestCase):
+    def payload(self, assignment, spans):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            event = write_call(root)
+            event["call"].update(channel_assignment_start=assignment, saved_transmissions=spans,
+                                 phase2_tdma=1, tdma_slot=1, clean_voice_pct=93.5,
+                                 audio_normalized=True, errorList=[{"pos": 0, "frames": 2}])
+            header, data, pcm = callstream.make_payload(event, root)
+            self.assertEqual(struct.unpack("<4sQI", header), (b"PZZA", len(data), 8))
+            self.assertEqual(len(pcm), 16)
+            return json.loads(data)
+
+    def test_saved_ranges_and_assignment(self):
+        spans = [dict(start_sample=0, sample_count=3, first_ms=1000123, last_ms=1000123,
+                      source=7, error_count=2, frames=3, bad_frames=1),
+                 dict(start_sample=3, sample_count=5, first_ms=1000124, last_ms=1000124)]
+        for label in ("grant", "update", "unknown"):
+            meta = self.payload(label, spans)
+            a, b = meta["Transmissions"]
+            self.assertEqual(meta["AudioMappingStatus"], "exact_reconstructed")
+            self.assertEqual(meta["PossiblyIncompleteTransmissionStartTimeMs"],
+                             1000123 if label == "update" else None)
+            self.assertEqual(a["StartStatus"], {"grant": "observed_boundary", "update": "possibly_incomplete",
+                                               "unknown": "unknown"}[label])
+            self.assertEqual(b["StartStatus"], "unknown" if label == "unknown" else "observed_boundary")
+            self.assertEqual((a["SourceId"], a["ErrorCount"], a["BadFrameCount"], a["TdmaSlot"]), (7, 2, 1, 1))
+            self.assertIsNone(b["SourceId"])
+            self.assertFalse(b["ErrorCountAvailable"])
+            self.assertFalse(a["SpikeCountAvailable"])
+            self.assertTrue(meta["ProReception"]["audio_normalized"])
+            self.assertEqual(meta["ProReception"]["clean_voice_pct"], 93.5)
+
+    def test_invalid_span_preserves_only_the_parent(self):
+        for change in (dict(start_sample=1), dict(sample_count=7), dict(sample_count=9),
+                       dict(last_ms=1), dict(source=-1), dict(sample_count=True)):
+            span = dict(start_sample=0, sample_count=8, first_ms=1000123, last_ms=1000124)
+            span.update(change)
+            meta = self.payload("update", [span])
+            self.assertEqual(meta["AudioMappingStatus"], "unavailable")
+            self.assertEqual(meta["Transmissions"], [])
+            self.assertIn("mapping_error", meta["ProReception"])
+
     def test_rejects_wav_with_the_wrong_sample_rate(self):
         with TemporaryDirectory() as folder:
             root = Path(folder).resolve()
