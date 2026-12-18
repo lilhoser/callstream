@@ -342,3 +342,79 @@ How to use openssl to sniff SSL handshake:
 ```
 openssl s_client -connect <address>:<port> -showcerts
 ```
+
+## Trunk Recorder Pro
+
+The Linux plugin in [pro/callstream.py](pro/callstream.py) uses Trunk Recorder
+Pro's process plugin protocol. It requires Python 3.9 or newer and a PizzaWave
+build that accepts Callstream schema version 4. The shared library described
+above remains the plugin for regular Trunk Recorder.
+
+Place the script at an absolute path accessible to the Pro service and make it
+executable. Add this entry to Pro's configuration and restart only Pro when
+applying it. Use a test PizzaWave instance for a parallel trial.
+
+```json
+{
+  "plugins": {
+    "pizzawave-callstream": {
+      "path": "/opt/pizzawave-callstream/callstream.py",
+      "enabled": true,
+      "settings": { "host": "127.0.0.1", "port": 9123 }
+    }
+  }
+}
+```
+
+Keep Pro's WAV archive enabled during a trial so recordings remain available
+if ingest is unavailable. The plugin sends one completed, unencrypted, 8 kHz
+mono PCM WAV per TCP connection. Callstream has no receipt from PizzaWave, so
+check the receiving instance for persisted audio. Delivery failures are
+reported in Pro, and the adapter does not automatically resend them.
+
+The [tested Pro fork](https://github.com/lilhoser/trunk-recorder-pro/tree/11e2d6afc9b9f6c868cd7b3613de2d0202f488ef)
+already includes both evidence patches and the Airspy changes. Use it as
+a complete source tree without reapplying the patches.
+
+For upstream Pro v0.6.5 (`1faa497d87008481e71a14900c4fe86d4dcad87a`), apply
+[the assignment patch](pro/patches/assignment-start-v0.6.5.patch) followed by
+[the transmission patch](pro/patches/retained-transmissions-v0.6.5.patch)
+to a clean Pro source tree, then build Pro using its release instructions.
+The older v0.6.2 assignment patch only supplies assignment evidence.
+Keep unrelated radio driver fixes in your recorder build when upgrading.
+
+`channel_assignment_start` records a grant or update only when Pro attached
+a recorder on the message creating the assignment. A later refresh cannot
+replace it. Continuations stay unverified. Only a verified original grant
+can seed an incident. The adapter checks that `saved_transmissions` covers
+the entire retained WAV in sample order. A stock event without these
+ranges still forwards audio. Invalid coverage sets
+`ProReception.mapping_error` and leaves the timeline unavailable.
+Neither case uses rounded source changes to estimate ranges. Radio ID
+provenance stays unknown. Missing counters do not certify clean reception.
+
+For normalization, check each system's `recording.normalizeAudio` setting.
+A system override takes precedence over the global switch. After every
+recorder or adapter update, check a new P25 WAV and its JSON against the
+receiving database. Verify `ProReception.audio_normalized` matches the
+intended setting, `AudioMappingStatus` is `exact_reconstructed`, and stored
+transmission lengths sum to the WAV sample count. Normalization works on
+the saved waveform and can leave short or quiet signals unchanged. Archive
+raw samples separately if you need a pre-normalization comparison.
+
+Both the classic plugin and the optional Pro uploader give each SFTP
+packet a unique filename, including simultaneous calls in the same second.
+Pro archiving is disabled by default. See [SFTP configuration, verification
+and recovery](pro/ARCHIVE.md) before setting `archive_config`.
+
+Check the plugin with the following commands.
+
+```sh
+python3 -m unittest discover -s pro -p 'test_*.py'
+trunk-pro plugin run /opt/pizzawave-callstream/callstream.py ./recorded-call.json \
+  --settings ./test-settings.json --capture-dir "$(pwd)"
+```
+
+The Pro test settings file has the shape `{"config":{"host":"127.0.0.1","port":19123}}`.
+Use the TCP port of an isolated PizzaWave instance and check the call's
+audio and capture disposition there.

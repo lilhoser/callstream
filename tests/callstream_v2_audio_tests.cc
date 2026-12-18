@@ -1,9 +1,11 @@
 #include "../callstream_v2_audio.h"
 #include "../callstream_v3_capture.h"
+#include "../callstream_archive_name.h"
 
 #include <cassert>
 #include <cstdio>
 #include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -38,6 +40,19 @@ static void write_wav(const std::string& path, uint16_t channels, const std::vec
 }
 
 int main() {
+  const std::string timestamp = "2026-12-06-140209";
+  std::set<std::string> archive_names;
+  for (int i = 0; i < 4096; ++i) {
+    const std::string name = callstream_archive::unique_name(timestamp);
+    if (name.compare(0, timestamp.size() + 1, timestamp + "-") != 0 ||
+        name.size() != timestamp.size() + 1 + 36 + 4 ||
+        name.compare(name.size() - 4, 4, ".bin") != 0 ||
+        !archive_names.insert(name).second) {
+      std::fprintf(stderr, "Callstream SFTP filename is invalid or collides within one second.\n");
+      return 1;
+    }
+  }
+
   const std::string valid_path = "callstream-v2-valid.wav";
   const std::string stereo_path = "callstream-v2-stereo.wav";
   const std::string invalid_path = "callstream-v2-invalid.wav";

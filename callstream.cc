@@ -22,6 +22,7 @@
 #include <unordered_map>
 #include "callstream_v2_audio.h"
 #include "callstream_v3_capture.h"
+#include "callstream_archive_name.h"
 
 using namespace boost::asio;
 namespace asio = boost::asio;
@@ -933,7 +934,8 @@ private:
       buffer_info.pointer = (char*)buffer;
       buffer_info.size_left = total_size;
       std::string config_dest = sftp_client_info.dest;
-      std::string filename = fmt::format("{}-{}-{}.{}{}{}.bin", year, month, day, hour, min, sec);
+      std::string filename = callstream_archive::unique_name(
+        fmt::format("{:04d}-{:02d}-{:02d}-{:02d}{:02d}{:02d}", year, month, day, hour, min, sec));
       std::string destination;
       if (!config_dest.empty()) {
         destination = fmt::format("{}/{}/{}/{}/{}/{}",
